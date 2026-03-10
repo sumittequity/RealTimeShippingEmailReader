@@ -1,40 +1,87 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { google, gmail_v1 } from 'googleapis';
+import { User } from '../users/schemas/user.schema';
 
 @Injectable()
 export class GmailService {
     private readonly logger = new Logger(GmailService.name);
-    private gmail: gmail_v1.Gmail;
 
-    constructor(private configService: ConfigService) {
+    constructor(private configService: ConfigService) { }
+
+    private getClient(user?: User) {
         const clientId = this.configService.get<string>('GMAIL_CLIENT_ID');
         const clientSecret = this.configService.get<string>('GMAIL_CLIENT_SECRET');
-        const refreshToken = this.configService.get<string>('GMAIL_REFRESH_TOKEN');
 
         const auth = new google.auth.OAuth2(clientId, clientSecret);
-        auth.setCredentials({ refresh_token: refreshToken });
 
-        this.gmail = google.gmail({ version: 'v1', auth });
+        // Default to .env credentials for legacy/admin flows, 
+        // OR use specific user refresh token
+        const refreshToken = user?.refreshToken || this.configService.get<string>('GMAIL_REFRESH_TOKEN');
+
+        auth.setCredentials({ refresh_token: refreshToken });
+        return google.gmail({ version: 'v1', auth });
     }
 
-    async getUnreadEmails(): Promise<gmail_v1.Schema$Message[]> {
+    /**
+     * Subscribes a user to Google Cloud Pub/Sub push notifications.
+     */
+    async watchUserInbox(user: User): Promise<void> {
         try {
-            const res = await this.gmail.users.messages.list({
+            const gmail = this.getClient(user);
+            const topicName = this.configService.get<string>('GOOGLE_PUB_SUB_TOPIC');
+
+            this.logger.log(`Subscribing user ${user.email} to Gmail watch on topic: ${topicName}`);
+
+            const res = await gmail.users.watch({
                 userId: 'me',
-                q: 'is:unread',
+                requestBody: {
+                    labelIds: ['INBOX'],
+                    topicName,
+                },
             });
 
-            return res.data.messages || [];
+            // Note: HistoryId is provided here. We can save it to track changes.
+            // Expiration is also provided.
+            this.logger.log(`Watch successful for ${user.email}. HistoryID: ${res.data.historyId}`);
         } catch (error) {
-            this.logger.error('Error fetching unread emails', error);
+            this.logger.error(`Error starting watch for ${user.email}`, error);
+        }
+    }
+
+    /**
+     * Fetches only messages that changed since the lastHistoryId.
+     */
+    async getHistoryMessages(user: User, currentHistoryId: string): Promise<gmail_v1.Schema$Message[]> {
+        try {
+            const gmail = this.getClient(user);
+            const res = await gmail.users.history.list({
+                userId: 'me',
+                startHistoryId: user.lastHistoryId || currentHistoryId,
+                historyTypes: ['messageAdded'],
+            });
+
+            const messages: gmail_v1.Schema$Message[] = [];
+            if (res.data.history) {
+                res.data.history.forEach(h => {
+                    if (h.messagesAdded) {
+                        h.messagesAdded.forEach(ma => {
+                            if (ma.message) messages.push(ma.message);
+                        });
+                    }
+                });
+            }
+            return messages;
+        } catch (error) {
+            this.logger.error(`Error fetching history for ${user.email}`, error);
             return [];
         }
     }
 
-    async getEmailDetails(id: string): Promise<gmail_v1.Schema$Message> {
+    async getEmailDetails(id: string, user?: User): Promise<gmail_v1.Schema$Message> {
         try {
-            const res = await this.gmail.users.messages.get({
+            const gmail = this.getClient(user);
+            const res = await gmail.users.messages.get({
                 userId: 'me',
                 id,
                 format: 'full',
@@ -46,9 +93,10 @@ export class GmailService {
         }
     }
 
-    async markAsRead(id: string) {
+    async markAsRead(id: string, user?: User) {
         try {
-            await this.gmail.users.messages.modify({
+            const gmail = this.getClient(user);
+            await gmail.users.messages.modify({
                 userId: 'me',
                 id,
                 requestBody: {

@@ -41,3 +41,4 @@ lerna-debug.log*
 # Project specific
 shipping_emails.json
 .gemini/
+.package-lock.json
